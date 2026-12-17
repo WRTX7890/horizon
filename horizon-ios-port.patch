@@ -986,12 +986,12 @@ index 0000000..278d38e
 +    [ -d "$SDK" ] || { echo "iPhoneOS SDK not found at $SDK (git clone theos/sdks)"; exit 1; }
 +    export SDKROOT="$SDK"
 +    # cc-rs crates (libmimalloc-sys, objc2, bindgen) compile C for iOS through these:
-+    export CC="$CLANG --target=$TARGET16.0 -isysroot $SDK"
-+    export CXX="$CLANG --target=$TARGET16.0 -isysroot $SDK"
++    export CC="$CLANG --target=${TARGET}16.0 -isysroot $SDK"
++    export CXX="$CLANG --target=${TARGET}16.0 -isysroot $SDK"
 +    # No -isystem for clang builtins: it breaks stdint include_next into the SDK
-+    export CFLAGS="--target=$TARGET16.0 -isysroot $SDK"
++    export CFLAGS="--target=${TARGET}16.0 -isysroot $SDK"
 +    export CXXFLAGS="$CFLAGS"
-+    export BINDGEN_EXTRA_CLANG_ARGS="--target=$TARGET16.0 -isysroot $SDK"
++    export BINDGEN_EXTRA_CLANG_ARGS="--target=${TARGET}16.0 -isysroot $SDK"
 +    export AR="$LLVM_BIN/llvm-ar" RANLIB="$LLVM_BIN/llvm-ranlib"
 +    export CARGO_SDK_SYSROOT="$SDK"
 +    export PATH="$LLVM_BIN:$PATH"
