@@ -1,32 +1,16 @@
-# `cargo xtask …` runs the repository's task crate, so the commands in docs/perf-platform.md and
-# web/perf/README.md work as written. `cargo run -p xtask -- …` stays equivalent.
+# `cargo xtask …` runs the repository's task crate...
 [alias]
 xtask = "run --package xtask --"
-# Portable fast rebuild. The native release build is tools/build-runtime.sh,
-# because a cargo alias cannot set RUSTFLAGS.
 dev = "build --locked --profile fast -p horizon-game -p horizon-prepare"
 
-# rustc's parallel front end: one crate's type checking and borrow checking spread over 8 threads.
-# horizon-client is one large crate, and its front end ran on one core: on an M1 Pro, clippy on it
-# from scratch took 30 s (lib) and 63 s (unit tests) with one thread, 10 s and 23 s with eight.
-# The flag is unstable, so the stable compiler accepts it only with RUSTC_BOOTSTRAP. A RUSTFLAGS
-# variable replaces these flags: the release builds set their own (game-build.yml, launcher.yml,
-# tools/build-runtime.sh) and so build without it.
 [env]
 RUSTC_BOOTSTRAP = "1"
 
 [build]
 rustflags = []
-# iOS cross-compilation from Linux: clang-19 (driver) + ld64.lld (Mach-O linker) with the
-# iPhoneOS SDK from theos/sdks. cctools-port is not needed: ld64.lld links iOS binaries and
-# reads the SDK's .tbd stubs directly. build-ios.sh exports the env these reference.
+
+# iOS cross-compilation configuration
 [target.aarch64-apple-ios]
 linker = "clang-19"
-ar = { command = "llvm-ar" }
-ranlib = { command = "llvm-ranlib" }
-rustflags = [
-  "-C", "link-arg=--target=aarch64-apple-ios16.0",
-  "-C", "link-arg=--sysroot=${CARGO_SDK_SYSROOT}",
-  "-C", "link-arg=-mios-version-min=16.0",
-  "-C", "link-arg=-fuse-ld=lld",
-]
+# ar и ranlib лучше указывать через env в скрипте, но можно и тут, если пути фиксированы.
+# Однако в CI пути могут меняться, поэтому оставим только линкер.
