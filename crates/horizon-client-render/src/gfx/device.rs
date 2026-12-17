@@ -92,7 +92,8 @@ pub(crate) fn backend_order(
     wgpu_backend: bool,
 ) -> Vec<wgpu::Backends> {
     use wgpu::Backends;
-    if os == "macos" || wgpu_backend {
+    // Metal is the only backend on Apple platforms: macOS and iOS alike.
+    if os == "macos" || os == "ios" || wgpu_backend {
         return vec![Backends::default()];
     }
     let windows = os == "windows";
@@ -615,11 +616,16 @@ async fn open_backend(
     policy_api: GraphicsApi,
 ) -> std::result::Result<Opened, NoDevice> {
     let name = backends_name(backends);
-    let vulkan_req = (cfg!(not(target_os = "macos"))
-        && backends.with_env().contains(wgpu::Backends::VULKAN))
-    .then(crate::render_slots::vulkan_device::collect_once);
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let vulkan_req = backends
+        .with_env()
+        .contains(wgpu::Backends::VULKAN)
+        .then(crate::render_slots::vulkan_device::collect_once);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let vulkan_req: Option<()> = None;
     let open = |dx12_compiler| {
         let desc = instance_descriptor(backends, Some(window), allow_nonconformant, dx12_compiler);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         if let Some(req) = vulkan_req
             && !req.instance_extensions().is_empty()
             && let Some(instance) = horizon_hdr::vulkan_interop::create_vulkan_instance(
@@ -632,6 +638,7 @@ async fn open_backend(
         wgpu::Instance::new(desc)
     };
     let instance = open(wgpu::Dx12Compiler::Fxc);
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let (surface, adapter) = match surface_and_adapter(
         &instance,
         window,
@@ -644,6 +651,7 @@ async fn open_backend(
         Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
         Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
     };
+<<<<<<< ours
     // NVIDIA's Windows Vulkan driver before branch 430 crashes inside nvoglv64.dll
     // shortly after the first frame on some cards (#18073); skip it under Auto so
     // DirectX 12 runs on the same driver instead of the game dying uncatchably.
@@ -661,6 +669,14 @@ async fn open_backend(
             adapter_info.driver_info.trim()
         )));
     }
+=======
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let (surface, adapter) = match surface_and_adapter(&instance, window, offscreen).await {
+        Ok(found) => found,
+        Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
+        Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
+    };
+>>>>>>> theirs
     // NoAdapter, so `open_with_retry` asks again: with the non-conformant
     // adapters shown, wgpu ranks a real GPU (hasvk on Ivy Bridge or Haswell)
     // above a software one. The second try's error is final either way.
@@ -780,7 +796,9 @@ async fn surface_and_adapter(
     instance: &wgpu::Instance,
     window: &Arc<Window>,
     offscreen: bool,
-    adapter_picker: Option<crate::render_slots::vulkan_device::PickAdapterFn>,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))] adapter_picker: Option<
+        crate::render_slots::vulkan_device::PickAdapterFn,
+    >,
 ) -> std::result::Result<(Option<wgpu::Surface<'static>>, wgpu::Adapter), NoDevice> {
     let surface = if offscreen {
         None
@@ -791,6 +809,7 @@ async fn surface_and_adapter(
                 .map_err(|e| NoDevice::Failed(e.to_string()))?,
         )
     };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     if let Some(picker) = adapter_picker
         && let Some(raw_inst) = horizon_hdr::vulkan_interop::instance_raw_handle(instance)
         && let Some(target_phys) = picker(raw_inst)
@@ -842,6 +861,12 @@ async fn open_dxc(
         return None;
     };
     let instance = open(dx12_compiler::dxc(&dll));
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let why = match surface_and_adapter(&instance, window, offscreen).await {
+        Err(NoDevice::Failed(e) | NoDevice::NoAdapter(e)) => e,
+        Ok(_) => return None,
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let why = match surface_and_adapter(&instance, window, offscreen, None).await {
         Ok((surface, adapter)) if dx12_compiler::same_adapter(fxc, &adapter.get_info()) => {
             log::info!(

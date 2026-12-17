@@ -424,9 +424,15 @@ fn send_bluetooth<E: std::fmt::Display>(
 }
 
 /// Everywhere else the interrupt-out pipe is the path hidapi and SDL take, and it delivers.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "ios")))]
 fn write_bluetooth(device: &HidDevice, report: &[u8]) -> std::result::Result<(), HidError> {
     device.write(report).map(|_| ())
+}
+
+/// iOS has no hidapi, so no pad output: the Link never opens there.
+#[cfg(all(windows, target_os = "ios"))]
+fn write_bluetooth(_device: &(), _report: &[u8]) -> std::result::Result<(), ()> {
+    Ok(())
 }
 
 /// A one-shot diagnostic for a DualShock 4 on Bluetooth, when `HORIZON_CONTROLLER_PROBE` is set:
@@ -501,6 +507,7 @@ fn probe_write(
 /// carries output. A DualShock 4 on Bluetooth also gets a line naming the pad, whether it lists a
 /// serial, and which report it was given: that is the question a "no vibration over Bluetooth"
 /// report turns on.
+#[cfg(not(target_os = "ios"))]
 fn log_open(info: &hidapi::DeviceInfo, frame: Frame, transport: Transport, report: Report) {
     if std::env::var_os("HORIZON_CONTROLLER_LOG").is_none() {
         return;

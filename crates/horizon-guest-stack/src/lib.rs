@@ -2,6 +2,8 @@
 
 #[path = "guest_stack_constants.rs"]
 mod constants;
+#[cfg(target_os = "ios")]
+pub mod ios_log;
 pub use constants::{GUEST_STACK_BYTES, HOST_HEADROOM};
 
 /// Spawn guarantees the reservation even on platforms without a stack-size query.
@@ -45,6 +47,12 @@ pub fn run_on_guest_stack(test: impl FnOnce() + Send + 'static) {
 /// allocates. It stays on the main thread, where AppKit needs the window and the event loop, and
 /// where a guest's host imports find their caller's state.
 pub fn run_main<R>(body: impl FnOnce() -> R) -> R {
+    // iOS: the earliest startup trace; stderr is /dev/null there.
+    #[cfg(target_os = "ios")]
+    {
+        ios_log::install_panic_logging();
+        ios_log::log(format_args!("run_main: horizon starting"));
+    }
     #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
     {
         // SAFETY: pthread_main_np only reads the calling thread's identity.

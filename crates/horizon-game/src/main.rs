@@ -9,6 +9,8 @@ static GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
 fn main() {
     horizon_guest_stack::run_main(|| {
         std::hint::black_box(&GAME_IDENTITY);
+        #[cfg(target_os = "ios")]
+        horizon_guest_stack::ios_log::log(format_args!("main: entering horizon_game::main"));
         horizon_game::main();
     });
 }

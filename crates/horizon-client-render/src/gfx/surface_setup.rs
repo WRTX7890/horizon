@@ -272,7 +272,8 @@ pub(super) async fn open_adapter(
         experimental_features: mesh_shader::experimental(features),
         ..Default::default()
     };
-    #[cfg(not(target_os = "macos"))]
+    // No Vulkan device path on Apple platforms (macOS and iOS run Metal only).
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let opened = match info.backend {
         wgpu::Backend::Vulkan => {
             let extra = crate::render_slots::vulkan_device::collect_once().device_extensions();
@@ -280,7 +281,7 @@ pub(super) async fn open_adapter(
         }
         _ => None,
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let opened = None;
     let opened = match opened {
         Some(opened) => opened,
@@ -290,6 +291,7 @@ pub(super) async fn open_adapter(
         Ok(opened) => opened,
         Err(e) => return Err(AdapterFailure::Failed(format!("{name} device: {e}"))),
     };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     if info.backend == wgpu::Backend::Vulkan {
         horizon_hdr::vulkan_interop::record_granted_from_device(&device);
     }

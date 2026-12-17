@@ -128,6 +128,20 @@ impl Loading {
         );
         // `--offscreen` renders into a texture: its window would only show white.
         let window_step = startup::step("window.create");
+        // iOS: winit builds a UIView that fills the screen; an explicit fullscreen mode
+        // (and the desktop inner size) does not apply there.
+        #[cfg(target_os = "ios")]
+        let window = match event_loop.create_window(
+            attributes.with_visible(!self.options.as_ref().is_some_and(|o| o.offscreen)),
+        ) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.error = Some(e.into());
+                event_loop.exit();
+                return;
+            }
+        };
+        #[cfg(not(target_os = "ios"))]
         let window = match event_loop.create_window(
             attributes
                 .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))

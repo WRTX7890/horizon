@@ -33,6 +33,8 @@ pub fn prepare() -> Startup {
         Ok((launch, options))
     })();
     let (launch, options) = result.unwrap_or_else(|error| {
+        #[cfg(target_os = "ios")]
+        horizon_guest_stack::ios_log::log(format_args!("entry::prepare failed: {error}"));
         eprintln!("Horizon: {error}");
         std::process::exit(game::exit_code::USAGE);
     });

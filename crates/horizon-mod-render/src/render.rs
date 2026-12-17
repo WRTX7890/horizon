@@ -14,7 +14,11 @@ pub use generated::{
 pub use horizon_client_render::render_slots::celestial_sky::{
     CelestialDrawError, CelestialSky, CelestialVertex, MAX_CELESTIAL_TRIANGLES,
 };
+<<<<<<< ours
 pub use horizon_client_render::render_slots::upscale::NativeUpscale;
+=======
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+>>>>>>> theirs
 pub use horizon_client_render::render_slots::vulkan_device::{
     PickAdapterFn, VulkanDeviceHandles, VulkanDeviceRequest, VulkanGranted, VulkanTextureHandle,
     device_handles as vulkan_device_handles, granted_extensions as vulkan_granted_extensions,
@@ -463,12 +467,14 @@ pub fn native_upscale(frame: &mut NativeUpscale<'_>) {
 }
 
 /// Whether a mixin replaced [`vulkan_device_request`].
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn vulkan_device_request_hooked() -> bool {
     replaced!(vulkan_device_request)
 }
 
 /// Called at most once on Vulkan startup so native mods can add Vulkan instance/device
 /// extensions or register a physical-device affinity callback ([`VulkanDeviceRequest`]).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 #[inline(never)]
 #[horizon_mod_api_macros::replaceable]
 pub fn vulkan_device_request(req: &mut VulkanDeviceRequest) {
@@ -482,7 +488,11 @@ pub use horizon_client_render::render_slots::WorldLook;
 pub fn install() {
     use horizon_client_render::render_slots as engine;
     engine::celestial_sky::install(|| replaced!(celestial_sky).then_some(celestial_sky));
+<<<<<<< ours
     engine::upscale::install(|| replaced!(native_upscale).then_some(native_upscale));
+=======
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+>>>>>>> theirs
     engine::vulkan_device::install(|| {
         replaced!(vulkan_device_request).then_some(vulkan_device_request)
     });

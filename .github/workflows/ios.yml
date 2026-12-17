@@ -1,0 +1,81 @@
+name: iOS (Linux cross)
+
+# Builds Horizon.ipa for aarch64-apple-ios WITHOUT any Mac: a Linux runner,
+# Debian/Ubuntu clang-19 + ld64.lld (links Mach-O and reads the SDK's .tbd stubs
+# directly — cctools-port is NOT needed) and the iPhoneOS 16.5 SDK from theos/sdks.
+#
+# Free-tier friendly: Linux minutes are free; macOS runners are not.
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Cargo profile: fast (default) or release"
+        default: fast
+        type: string
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+
+permissions: {}
+
+concurrency:
+  group: ios-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: Horizon.ipa (Linux -> aarch64-apple-ios)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The LLVM toolchain (clang-19, ld64.lld, llvm-ar)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19 llvm-19-tools libclang-common-19-dev
+
+      - name: The Rust toolchain pinned by tools/ci/rust-version
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+        id: rust
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: aarch64-apple-ios
+
+      - name: The iPhoneOS SDK (theos/sdks)
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          cd "$RUNNER_TEMP/sdks" && git sparse-checkout set iPhoneOS16.5.sdk
+          du -sh iPhoneOS16.5.sdk
+
+      - name: Build Horizon.ipa
+        env:
+          PROFILE: ${{ inputs.profile || 'fast' }}
+          SDK: ${{ runner.temp }}/sdks/iPhoneOS16.5.sdk
+          CLANG: /usr/lib/llvm-19/bin/clang-19
+          CLANG_INC: /usr/lib/llvm-19/lib/clang/19/include
+        run: |
+          set -euo pipefail
+          PROFILE="${PROFILE:-fast}" ./packaging/ios/build-ios.sh
+
+      - name: The bare binary, for direct use
+        run: |
+          profile="${{ inputs.profile || '' }}"
+          cp "target/aarch64-apple-ios/${profile:-fast}/horizon-client" horizon-client-ios-aarch64
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Horizon-ios-ipa-linux
+          path: |
+            packaging/ios/Horizon.ipa
+            packaging/ios/hello-ios.ipa
+            horizon-client-ios-aarch64
+          if-no-files-found: error
+          retention-days: 14

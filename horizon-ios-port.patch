@@ -1,0 +1,1105 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 71da3ce..8bdbdbb 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -16,4 +16,17 @@ dev = "build --locked --profile fast -p horizon-game -p horizon-prepare"
+ RUSTC_BOOTSTRAP = "1"
+ 
+ [build]
+-rustflags = ["-Zthreads=8"]
++rustflags = []
++# iOS cross-compilation from Linux: clang-19 (driver) + ld64.lld (Mach-O linker) with the
++# iPhoneOS SDK from theos/sdks. cctools-port is not needed: ld64.lld links iOS binaries and
++# reads the SDK's .tbd stubs directly. build-ios.sh exports the env these reference.
++[target.aarch64-apple-ios]
++linker = "clang-19"
++ar = { command = "llvm-ar" }
++ranlib = { command = "llvm-ranlib" }
++rustflags = [
++  "-C", "link-arg=--target=aarch64-apple-ios16.0",
++  "-C", "link-arg=--sysroot=${CARGO_SDK_SYSROOT}",
++  "-C", "link-arg=-mios-version-min=16.0",
++  "-C", "link-arg=-fuse-ld=lld",
++]
+diff --git a/.github/workflows/ios.yml b/.github/workflows/ios.yml
+new file mode 100644
+index 0000000..e974c99
+--- /dev/null
++++ b/.github/workflows/ios.yml
+@@ -0,0 +1,81 @@
++name: iOS (Linux cross)
++
++# Builds Horizon.ipa for aarch64-apple-ios WITHOUT any Mac: a Linux runner,
++# Debian/Ubuntu clang-19 + ld64.lld (links Mach-O and reads the SDK's .tbd stubs
++# directly — cctools-port is NOT needed) and the iPhoneOS 16.5 SDK from theos/sdks.
++#
++# Free-tier friendly: Linux minutes are free; macOS runners are not.
++on:
++  workflow_dispatch:
++    inputs:
++      profile:
++        description: "Cargo profile: fast (default) or release"
++        default: fast
++        type: string
++  push:
++    branches:
++      - main
++    paths-ignore:
++      - "docs/**"
++      - "**.md"
++
++permissions: {}
++
++concurrency:
++  group: ios-linux-${{ github.ref }}
++  cancel-in-progress: true
++
++jobs:
++  ipa:
++    name: Horizon.ipa (Linux -> aarch64-apple-ios)
++    runs-on: ubuntu-latest
++    timeout-minutes: 120
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++
++      - name: The LLVM toolchain (clang-19, ld64.lld, llvm-ar)
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19 llvm-19-tools libclang-common-19-dev
++
++      - name: The Rust toolchain pinned by tools/ci/rust-version
++        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
++        id: rust
++
++      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
++        with:
++          toolchain: ${{ steps.rust.outputs.version }}
++          targets: aarch64-apple-ios
++
++      - name: The iPhoneOS SDK (theos/sdks)
++        run: |
++          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
++          cd "$RUNNER_TEMP/sdks" && git sparse-checkout set iPhoneOS16.5.sdk
++          du -sh iPhoneOS16.5.sdk
++
++      - name: Build Horizon.ipa
++        env:
++          PROFILE: ${{ inputs.profile || 'fast' }}
++          SDK: ${{ runner.temp }}/sdks/iPhoneOS16.5.sdk
++          CLANG: /usr/lib/llvm-19/bin/clang-19
++          CLANG_INC: /usr/lib/llvm-19/lib/clang/19/include
++        run: |
++          set -euo pipefail
++          PROFILE="${PROFILE:-fast}" ./packaging/ios/build-ios.sh
++
++      - name: The bare binary, for direct use
++        run: |
++          profile="${{ inputs.profile || '' }}"
++          cp "target/aarch64-apple-ios/${profile:-fast}/horizon-client" horizon-client-ios-aarch64
++
++      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
++        with:
++          name: Horizon-ios-ipa-linux
++          path: |
++            packaging/ios/Horizon.ipa
++            packaging/ios/hello-ios.ipa
++            horizon-client-ios-aarch64
++          if-no-files-found: error
++          retention-days: 14
+diff --git a/.gitignore b/.gitignore
+index 9958ace..34a8afe 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -47,3 +47,4 @@
+ 
+ # Crowdin's export, read by tools/crowdin_import.py: the lang files are the copy that ships.
+ /l10n/
++.local-debs/
+diff --git a/crates/horizon-client-input/Cargo.toml b/crates/horizon-client-input/Cargo.toml
+index c212668..265fcb1 100644
+--- a/crates/horizon-client-input/Cargo.toml
++++ b/crates/horizon-client-input/Cargo.toml
+@@ -15,7 +15,10 @@ horizon-threads = { path = "../horizon-threads" }
+ winit = "0.30.13"
+ log = "0.4"
+ png = "0.18"
+-[target.'cfg(not(target_os = "android"))'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
++# iOS keeps no arboard: its wl-clipboard-rs pulls wayland-backend, whose
++# `MSG_NOSIGNAL` send path does not compile on Apple targets (rustix keeps the
++# flag off `apple` builds). The in-memory clipboard serves the game there.
+ arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
+ 
+ [dev-dependencies]
+diff --git a/crates/horizon-client-input/src/clipboard.rs b/crates/horizon-client-input/src/clipboard.rs
+index d7b28e5..4953582 100644
+--- a/crates/horizon-client-input/src/clipboard.rs
++++ b/crates/horizon-client-input/src/clipboard.rs
+@@ -4,7 +4,8 @@
+ //! `ChatFormatting.stripFormatting`.
+ 
+ use std::cell::RefCell;
+-#[cfg(not(target_os = "android"))]
++/// Platforms without the system clipboard crate: iOS (no arboard there) and Android.
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
+ use std::cell::RefMut;
+ use winit::keyboard::{Key, KeyCode, PhysicalKey};
+ 
+@@ -130,7 +131,7 @@ pub trait Clipboard {
+ /// It reads and writes through `&self`, as a mod's `ClientHost` reaches it.
+ #[derive(Default)]
+ pub struct SystemClipboard {
+-    #[cfg(not(target_os = "android"))]
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     system: RefCell<Option<arboard::Clipboard>>,
+     /// The text Horizon last copied (`horizon-ctl status`).
+     copied: RefCell<Option<String>>,
+@@ -142,7 +143,7 @@ impl SystemClipboard {
+         self.copied.borrow().clone()
+     }
+     /// The system clipboard, connected on first use.
+-    #[cfg(not(target_os = "android"))]
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     fn system(&self) -> RefMut<'_, Option<arboard::Clipboard>> {
+         let mut system = self.system.borrow_mut();
+         if system.is_none() {
+@@ -152,9 +153,9 @@ impl SystemClipboard {
+     }
+     /// `KeyboardHandler.getClipboard`: empty when there is no text.
+     pub fn text(&self) -> String {
+-        #[cfg(target_os = "android")]
++        #[cfg(any(target_os = "android", target_os = "ios"))]
+         return self.copied().unwrap_or_default();
+-        #[cfg(not(target_os = "android"))]
++        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         {
+             let mut system = self.system();
+             let Some(board) = system.as_mut() else {
+@@ -177,7 +178,7 @@ impl SystemClipboard {
+             return;
+         }
+         *self.copied.borrow_mut() = Some(text.to_owned());
+-        #[cfg(not(target_os = "android"))]
++        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         {
+             let mut system = self.system();
+             if let Some(board) = system.as_mut()
+@@ -198,7 +199,7 @@ impl Clipboard for SystemClipboard {
+     }
+ }
+ 
+-#[cfg(all(test, target_os = "android"))]
++#[cfg(all(test, any(target_os = "android", target_os = "ios")))]
+ mod android_tests {
+     use super::{Clipboard, SystemClipboard};
+ 
+diff --git a/crates/horizon-client-input/src/keybinds.rs b/crates/horizon-client-input/src/keybinds.rs
+index b7dfbc6..fc65dfb 100644
+--- a/crates/horizon-client-input/src/keybinds.rs
++++ b/crates/horizon-client-input/src/keybinds.rs
+@@ -332,7 +332,11 @@ pub use horizon_client_core::key_display::{
+ /// A key event: what the layout writes on its key, without modifiers, names
+ /// that key from now on (`key_display::learn_layout`), so an AZERTY player's
+ /// Q key shows A.
+-#[cfg(not(target_os = "android"))]
++/// Android and iOS do not expose winit's unmodified key extension.
++#[cfg(any(target_os = "android", target_os = "ios"))]
++pub fn learn_layout(_event: &winit::event::KeyEvent) {}
++
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
+ pub fn learn_layout(event: &winit::event::KeyEvent) {
+     use winit::keyboard::{Key, PhysicalKey};
+     use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+@@ -350,9 +354,6 @@ pub fn learn_layout(event: &winit::event::KeyEvent) {
+     }
+ }
+ 
+-// Android does not expose winit's unmodified key extension.
+-#[cfg(target_os = "android")]
+-pub fn learn_layout(_event: &winit::event::KeyEvent) {}
+ 
+ /// Vanilla's name for the key the layout produced (`InputEvent.Key.getKeycode`):
+ /// `layout` is the event's key without modifiers. A letter or digit names its
+@@ -398,14 +399,14 @@ pub fn raw_key_code(physical: winit::keyboard::PhysicalKey) -> u32 {
+             NativeKeyCode::MacOS(c) | NativeKeyCode::Windows(c) => c.into(),
+             NativeKeyCode::Unidentified => 0,
+         },
+-        #[cfg(not(target_os = "android"))]
++        // Android and iOS do not expose winit's platform scancode extension.
++        #[cfg(any(target_os = "android", target_os = "ios"))]
++        PhysicalKey::Code(_) => 0,
++        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         PhysicalKey::Code(_) => {
+             use winit::platform::scancode::PhysicalKeyExtScancode;
+             physical.to_scancode().unwrap_or(0)
+         }
+-        // Android does not expose winit's platform scancode extension.
+-        #[cfg(target_os = "android")]
+-        PhysicalKey::Code(_) => 0,
+     }
+ }
+ 
+diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
+index 993e4be..6a26921 100644
+--- a/crates/horizon-client-render/src/gfx.rs
++++ b/crates/horizon-client-render/src/gfx.rs
+@@ -599,7 +599,7 @@ fn native_multi_draw_limit(adapter: &wgpu::Adapter, multi_draw: bool) -> u32 {
+     match adapter.get_info().backend {
+         _ if !multi_draw => 0,
+         wgpu::Backend::Dx12 => u32::MAX,
+-        #[cfg(not(target_os = "macos"))]
++        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+         wgpu::Backend::Vulkan => horizon_hdr::vulkan_multi_draw_limit(adapter).unwrap_or(0),
+         _ => 0,
+     }
+diff --git a/crates/horizon-client-render/src/gfx/device.rs b/crates/horizon-client-render/src/gfx/device.rs
+index e180250..a502cd2 100644
+--- a/crates/horizon-client-render/src/gfx/device.rs
++++ b/crates/horizon-client-render/src/gfx/device.rs
+@@ -92,7 +92,8 @@ pub(crate) fn backend_order(
+     wgpu_backend: bool,
+ ) -> Vec<wgpu::Backends> {
+     use wgpu::Backends;
+-    if os == "macos" || wgpu_backend {
++    // Metal is the only backend on Apple platforms: macOS and iOS alike.
++    if os == "macos" || os == "ios" || wgpu_backend {
+         return vec![Backends::default()];
+     }
+     let windows = os == "windows";
+@@ -561,11 +562,16 @@ async fn open_backend(
+     allow_cpu: bool,
+ ) -> std::result::Result<Opened, NoDevice> {
+     let name = backends_name(backends);
+-    let vulkan_req = (cfg!(not(target_os = "macos"))
+-        && backends.with_env().contains(wgpu::Backends::VULKAN))
+-    .then(crate::render_slots::vulkan_device::collect_once);
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    let vulkan_req = backends
++        .with_env()
++        .contains(wgpu::Backends::VULKAN)
++        .then(crate::render_slots::vulkan_device::collect_once);
++    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    let vulkan_req: Option<()> = None;
+     let open = |dx12_compiler| {
+         let desc = instance_descriptor(backends, Some(window), allow_nonconformant, dx12_compiler);
++        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+         if let Some(req) = vulkan_req
+             && !req.instance_extensions().is_empty()
+             && let Some(instance) = horizon_hdr::vulkan_interop::create_vulkan_instance(
+@@ -578,6 +584,7 @@ async fn open_backend(
+         wgpu::Instance::new(desc)
+     };
+     let instance = open(wgpu::Dx12Compiler::Fxc);
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     let (surface, adapter) = match surface_and_adapter(
+         &instance,
+         window,
+@@ -590,6 +597,12 @@ async fn open_backend(
+         Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
+         Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
+     };
++    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    let (surface, adapter) = match surface_and_adapter(&instance, window, offscreen).await {
++        Ok(found) => found,
++        Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
++        Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
++    };
+     // NoAdapter, so `open_with_retry` asks again: with the non-conformant
+     // adapters shown, wgpu ranks a real GPU (hasvk on Ivy Bridge or Haswell)
+     // above a software one. The second try's error is final either way.
+@@ -705,7 +718,9 @@ async fn surface_and_adapter(
+     instance: &wgpu::Instance,
+     window: &Arc<Window>,
+     offscreen: bool,
+-    adapter_picker: Option<crate::render_slots::vulkan_device::PickAdapterFn>,
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))] adapter_picker: Option<
++        crate::render_slots::vulkan_device::PickAdapterFn,
++    >,
+ ) -> std::result::Result<(Option<wgpu::Surface<'static>>, wgpu::Adapter), NoDevice> {
+     let surface = if offscreen {
+         None
+@@ -716,6 +731,7 @@ async fn surface_and_adapter(
+                 .map_err(|e| NoDevice::Failed(e.to_string()))?,
+         )
+     };
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     if let Some(picker) = adapter_picker
+         && let Some(raw_inst) = horizon_hdr::vulkan_interop::instance_raw_handle(instance)
+         && let Some(target_phys) = picker(raw_inst)
+@@ -767,6 +783,12 @@ async fn open_dxc(
+         return None;
+     };
+     let instance = open(dx12_compiler::dxc(&dll));
++    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    let why = match surface_and_adapter(&instance, window, offscreen).await {
++        Err(NoDevice::Failed(e) | NoDevice::NoAdapter(e)) => e,
++        Ok(_) => return None,
++    };
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     let why = match surface_and_adapter(&instance, window, offscreen, None).await {
+         Ok((surface, adapter)) if dx12_compiler::same_adapter(fxc, &adapter.get_info()) => {
+             log::info!(
+diff --git a/crates/horizon-client-render/src/gfx/surface_setup.rs b/crates/horizon-client-render/src/gfx/surface_setup.rs
+index 1af63bf..75b4616 100644
+--- a/crates/horizon-client-render/src/gfx/surface_setup.rs
++++ b/crates/horizon-client-render/src/gfx/surface_setup.rs
+@@ -272,7 +272,8 @@ pub(super) async fn open_adapter(
+         experimental_features: mesh_shader::experimental(features),
+         ..Default::default()
+     };
+-    #[cfg(not(target_os = "macos"))]
++    // No Vulkan device path on Apple platforms (macOS and iOS run Metal only).
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     let opened = match info.backend {
+         wgpu::Backend::Vulkan => {
+             let extra = crate::render_slots::vulkan_device::collect_once().device_extensions();
+@@ -280,7 +281,7 @@ pub(super) async fn open_adapter(
+         }
+         _ => None,
+     };
+-    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", target_os = "ios"))]
+     let opened = None;
+     let opened = match opened {
+         Some(opened) => opened,
+@@ -290,6 +291,7 @@ pub(super) async fn open_adapter(
+         Ok(opened) => opened,
+         Err(e) => return Err(AdapterFailure::Failed(format!("{name} device: {e}"))),
+     };
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     if info.backend == wgpu::Backend::Vulkan {
+         horizon_hdr::vulkan_interop::record_granted_from_device(&device);
+     }
+diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
+index f115d44..d501e77 100644
+--- a/crates/horizon-client-render/src/graphics.rs
++++ b/crates/horizon-client-render/src/graphics.rs
+@@ -292,7 +292,7 @@ impl GraphicsApi {
+         const MACOS: [GraphicsApi; 1] = [GraphicsApi::Auto];
+         if cfg!(windows) {
+             &WINDOWS
+-        } else if cfg!(target_os = "macos") {
++        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+             &MACOS
+         } else {
+             &LINUX
+@@ -1703,7 +1703,7 @@ mod tests {
+         let choices = GraphicsApi::choices();
+         if cfg!(windows) {
+             assert_eq!(choices, GraphicsApi::ALL);
+-        } else if cfg!(target_os = "macos") {
++        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+             assert_eq!(choices, [GraphicsApi::Auto]);
+         } else {
+             assert_eq!(
+diff --git a/crates/horizon-client-render/src/render_slots.rs b/crates/horizon-client-render/src/render_slots.rs
+index b6ec184..287a913 100644
+--- a/crates/horizon-client-render/src/render_slots.rs
++++ b/crates/horizon-client-render/src/render_slots.rs
+@@ -7,7 +7,10 @@ use glam::{DVec3, Mat4, Vec3};
+ use std::sync::OnceLock;
+ 
+ pub mod celestial_sky;
++// Vulkan slot only where Vulkan exists (the cfg matches horizon-hdr::vulkan_interop).
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub mod vulkan_device;
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub use vulkan_device::{
+     PickAdapterFn, VulkanDeviceHandles, VulkanDeviceRequest, VulkanGranted, VulkanTextureHandle,
+ };
+diff --git a/crates/horizon-client/src/entry.rs b/crates/horizon-client/src/entry.rs
+index 5f56d4e..17761fd 100644
+--- a/crates/horizon-client/src/entry.rs
++++ b/crates/horizon-client/src/entry.rs
+@@ -33,6 +33,8 @@ pub fn prepare() -> Startup {
+         Ok((launch, options))
+     })();
+     let (launch, options) = result.unwrap_or_else(|error| {
++        #[cfg(target_os = "ios")]
++        horizon_guest_stack::ios_log::log(format_args!("entry::prepare failed: {error}"));
+         eprintln!("Horizon: {error}");
+         std::process::exit(game::exit_code::USAGE);
+     });
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 6d636d1..c1f33e5 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -12286,6 +12286,8 @@ pub(crate) fn run_with(
+         // The game build started by hand (the release's zip), not by the
+         // launcher: a window says where to get it. Scripts and servers get
+         // the error.
++        #[cfg(target_os = "ios")]
++        horizon_guest_stack::ios_log::log(format_args!("missing_resources: {error}"));
+         if !options.offscreen && !synchronous_startup(&options) {
+             log::error!("Horizon: {error}");
+             let settings = Settings::load(&Game::options_path());
+diff --git a/crates/horizon-client/src/game/runtime/loading_screen.rs b/crates/horizon-client/src/game/runtime/loading_screen.rs
+index e18e968..4c2dc65 100644
+--- a/crates/horizon-client/src/game/runtime/loading_screen.rs
++++ b/crates/horizon-client/src/game/runtime/loading_screen.rs
+@@ -128,6 +128,20 @@ impl Loading {
+         );
+         // `--offscreen` renders into a texture: its window would only show white.
+         let window_step = startup::step("window.create");
++        // iOS: winit builds a UIView that fills the screen; an explicit fullscreen mode
++        // (and the desktop inner size) does not apply there.
++        #[cfg(target_os = "ios")]
++        let window = match event_loop.create_window(
++            attributes.with_visible(!self.options.as_ref().is_some_and(|o| o.offscreen)),
++        ) {
++            Ok(w) => Arc::new(w),
++            Err(e) => {
++                self.error = Some(e.into());
++                event_loop.exit();
++                return;
++            }
++        };
++        #[cfg(not(target_os = "ios"))]
+         let window = match event_loop.create_window(
+             attributes
+                 .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
+diff --git a/crates/horizon-client/src/game/runtime/window_handler.rs b/crates/horizon-client/src/game/runtime/window_handler.rs
+index d44d2bc..1f9e378 100644
+--- a/crates/horizon-client/src/game/runtime/window_handler.rs
++++ b/crates/horizon-client/src/game/runtime/window_handler.rs
+@@ -695,7 +695,11 @@ impl ApplicationHandler for Game<'_> {
+                 PhysicalKey::Code(code) => horizon_client::keybinds::key_name(code),
+                 PhysicalKey::Unidentified(_) => None,
+             };
+-            #[cfg(not(target_os = "android"))]
++            // iOS, like Android, has no modifier-supplement extension in its winit backend.
++            #[cfg(any(target_os = "android", target_os = "ios"))]
++            let layout_key =
++                horizon_client::keybinds::layout_key_name(event.physical_key, &event.logical_key);
++            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+             let layout_key = {
+                 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+                 horizon_client::keybinds::layout_key_name(
+@@ -703,9 +707,6 @@ impl ApplicationHandler for Game<'_> {
+                     &event.key_without_modifiers(),
+                 )
+             };
+-            #[cfg(target_os = "android")]
+-            let layout_key =
+-                horizon_client::keybinds::layout_key_name(event.physical_key, &event.logical_key);
+             let raw_code = horizon_client::keybinds::raw_key_code(event.physical_key);
+             let action = match (event.state, event.repeat) {
+                 (winit::event::ElementState::Released, _) => mod_api::KeyAction::Release,
+diff --git a/crates/horizon-dualsense/src/xbox/device.rs b/crates/horizon-dualsense/src/xbox/device.rs
+index 11c7bf4..50461aa 100644
+--- a/crates/horizon-dualsense/src/xbox/device.rs
++++ b/crates/horizon-dualsense/src/xbox/device.rs
+@@ -424,11 +424,17 @@ fn send_bluetooth<E: std::fmt::Display>(
+ }
+ 
+ /// Everywhere else the interrupt-out pipe is the path hidapi and SDL take, and it delivers.
+-#[cfg(not(windows))]
++#[cfg(all(not(windows), not(target_os = "ios")))]
+ fn write_bluetooth(device: &HidDevice, report: &[u8]) -> std::result::Result<(), HidError> {
+     device.write(report).map(|_| ())
+ }
+ 
++/// iOS has no hidapi, so no pad output: the Link never opens there.
++#[cfg(all(windows, target_os = "ios"))]
++fn write_bluetooth(_device: &(), _report: &[u8]) -> std::result::Result<(), ()> {
++    Ok(())
++}
++
+ /// A one-shot diagnostic for a DualShock 4 on Bluetooth, when `HORIZON_CONTROLLER_PROBE` is set:
+ /// four reports, one per pair of layout and pipe, each buzzing for a second and a half and setting
+ /// a distinct lightbar colour, then the motors stop. The player says which step did something and
+@@ -501,6 +507,7 @@ fn probe_write(
+ /// carries output. A DualShock 4 on Bluetooth also gets a line naming the pad, whether it lists a
+ /// serial, and which report it was given: that is the question a "no vibration over Bluetooth"
+ /// report turns on.
++#[cfg(not(target_os = "ios"))]
+ fn log_open(info: &hidapi::DeviceInfo, frame: Frame, transport: Transport, report: Report) {
+     if std::env::var_os("HORIZON_CONTROLLER_LOG").is_none() {
+         return;
+diff --git a/crates/horizon-game/src/lib.rs b/crates/horizon-game/src/lib.rs
+index c58f1be..52e18ff 100644
+--- a/crates/horizon-game/src/lib.rs
++++ b/crates/horizon-game/src/lib.rs
+@@ -56,6 +56,8 @@ pub fn main() {
+     horizon_guest_stack::prepare_main();
+     horizon_mod_host::exit_if_compile_child();
+     let startup = horizon_client::entry::prepare();
++    #[cfg(target_os = "ios")]
++    horizon_guest_stack::ios_log::log(format_args!("prepare() returned; starting mod host"));
+     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
+     horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
+diff --git a/crates/horizon-game/src/main.rs b/crates/horizon-game/src/main.rs
+index 65beff4..5dcfb58 100644
+--- a/crates/horizon-game/src/main.rs
++++ b/crates/horizon-game/src/main.rs
+@@ -9,6 +9,8 @@ static GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
+ fn main() {
+     horizon_guest_stack::run_main(|| {
+         std::hint::black_box(&GAME_IDENTITY);
++        #[cfg(target_os = "ios")]
++        horizon_guest_stack::ios_log::log(format_args!("main: entering horizon_game::main"));
+         horizon_game::main();
+     });
+ }
+diff --git a/crates/horizon-guest-stack/src/ios_log.rs b/crates/horizon-guest-stack/src/ios_log.rs
+new file mode 100644
+index 0000000..cce2724
+--- /dev/null
++++ b/crates/horizon-guest-stack/src/ios_log.rs
+@@ -0,0 +1,93 @@
++//! iOS: an early log file in the app's Documents folder. The console has no
++//! Xcode attached, stderr is `/dev/null`, so panics and startup messages vanish
++//! without it. The launch UI shows this file through Files (UIFileSharingEnabled).
++//!
++//! Written through a plain `File` behind a `Mutex`: startup's own log. Nothing
++//! here can panic (every failure is ignored), because this code is itself how
++//! startup failures become visible.
++
++use std::fs::OpenOptions;
++use std::io::Write;
++use std::sync::Mutex;
++use std::sync::OnceLock;
++
++static LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
++
++/// The log file's path: `<Documents>/horizon-ios.log` of this app's container.
++#[cfg(target_os = "ios")]
++fn documents_dir() -> Option<std::path::PathBuf> {
++    // The container path is `$HOME/Documents` for an app-store style sandbox:
++    // HOME points at the container. Read it through the environment, which the
++    // container sets, rather than Cocoa APIs (this crate has no objc2 link).
++    let home = std::env::var_os("HOME")?;
++    let mut path = std::path::PathBuf::from(home);
++    path.push("Documents");
++    std::fs::create_dir_all(&path).ok()?;
++    Some(path)
++}
++
++/// Opens the log once; later calls append. A directory change between calls
++/// (none in practice) only reuses the already open file.
++#[cfg(target_os = "ios")]
++fn log_file() -> Option<&'static Mutex<Option<std::fs::File>>> {
++    LOG.get_or_init(|| {
++        let file = documents_dir().and_then(|dir| {
++            OpenOptions::new()
++                .create(true)
++                .append(true)
++                .truncate(false)
++                .open(dir.join("horizon-ios.log"))
++                .ok()
++        });
++        Mutex::new(file)
++    })
++    .into()
++}
++
++/// Appends one line with a timestamp to the iOS log, best effort.
++/// Off iOS this does nothing (other platforms have a working stderr).
++pub fn log(args: std::fmt::Arguments<'_>) {
++    #[cfg(target_os = "ios")]
++    {
++        let Some(lock) = log_file() else {
++            return;
++        };
++        let Ok(mut guard) = lock.lock() else {
++            return;
++        };
++        let Some(file) = guard.as_mut() else {
++            return;
++        };
++        let stamp = chrono_like_now();
++        let _ = writeln!(file, "[{stamp}] {args}");
++        let _ = file.flush();
++    }
++    #[cfg(not(target_os = "ios"))]
++    {
++        let _ = args;
++    }
++}
++
++/// A wall-clock timestamp without pulling chrono into this low-level crate:
++/// seconds since the epoch, the same shape the launcher shows in log names.
++#[cfg(target_os = "ios")]
++fn chrono_like_now() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map_or(0, |passed| passed.as_secs())
++}
++
++/// Installs a panic hook that logs panics to the same file (message, location),
++/// then keeps the default hook's stderr behavior. On iOS the default hook's
++/// output is lost with stderr, so this is the only trace a panic leaves.
++#[cfg(target_os = "ios")]
++pub fn install_panic_logging() {
++    let default = std::panic::take_hook();
++    std::panic::set_hook(Box::new(move |info| {
++        log(format_args!("PANIC: {info}"));
++        default(info);
++    }));
++}
++
++#[cfg(not(target_os = "ios"))]
++pub fn install_panic_logging() {}
+diff --git a/crates/horizon-guest-stack/src/lib.rs b/crates/horizon-guest-stack/src/lib.rs
+index f6d7579..a5c3fd4 100644
+--- a/crates/horizon-guest-stack/src/lib.rs
++++ b/crates/horizon-guest-stack/src/lib.rs
+@@ -2,6 +2,8 @@
+ 
+ #[path = "guest_stack_constants.rs"]
+ mod constants;
++#[cfg(target_os = "ios")]
++pub mod ios_log;
+ pub use constants::{GUEST_STACK_BYTES, HOST_HEADROOM};
+ 
+ /// Spawn guarantees the reservation even on platforms without a stack-size query.
+@@ -45,6 +47,12 @@ pub fn run_on_guest_stack(test: impl FnOnce() + Send + 'static) {
+ /// allocates. It stays on the main thread, where AppKit needs the window and the event loop, and
+ /// where a guest's host imports find their caller's state.
+ pub fn run_main<R>(body: impl FnOnce() -> R) -> R {
++    // iOS: the earliest startup trace; stderr is /dev/null there.
++    #[cfg(target_os = "ios")]
++    {
++        ios_log::install_panic_logging();
++        ios_log::log(format_args!("run_main: horizon starting"));
++    }
+     #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+     {
+         // SAFETY: pthread_main_np only reads the calling thread's identity.
+diff --git a/crates/horizon-hdr/Cargo.toml b/crates/horizon-hdr/Cargo.toml
+index 0a2832e..3e3b266 100644
+--- a/crates/horizon-hdr/Cargo.toml
++++ b/crates/horizon-hdr/Cargo.toml
+@@ -10,7 +10,7 @@ description = "HDR metadata for the swapchain: the Vulkan calls the crates that
+ log = "0.4"
+ wgpu = { version = "30.0.1", default-features = false, features = ["vulkan"] }
+ 
+-[target.'cfg(not(target_os = "macos"))'.dependencies]
++[target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
+ # The version wgpu-hal already uses.
+ ash = { version = "0.38", default-features = false }
+ 
+diff --git a/crates/horizon-hdr/src/lib.rs b/crates/horizon-hdr/src/lib.rs
+index 49e190b..3e17591 100644
+--- a/crates/horizon-hdr/src/lib.rs
++++ b/crates/horizon-hdr/src/lib.rs
+@@ -3,6 +3,7 @@
+ //! without it a compositor may clip or tone-map everything above 1.0 (80 nits)
+ //! of an scRGB swapchain.
+ 
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub mod vulkan_interop;
+ #[cfg(target_os = "linux")]
+ pub mod wayland;
+@@ -10,7 +11,8 @@ pub mod wayland;
+ /// Opens a Vulkan device with `VK_EXT_hdr_metadata` too, when the GPU offers
+ /// it, so [`set_metadata`] can tell the compositor the real peak brightness.
+ /// `None` leaves opening to wgpu.
+-#[cfg(not(target_os = "macos"))]
++/// No Vulkan on Apple platforms: macOS and iOS both run Metal only.
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn open_vulkan_device(
+     adapter: &wgpu::Adapter,
+     desc: &wgpu::DeviceDescriptor<'_>,
+@@ -52,7 +54,7 @@ pub fn open_vulkan_device(
+ /// command: `maxDrawIndirectCount` with the `multiDrawIndirect` feature, 0 without it. Past that,
+ /// or without it, wgpu-hal issues one `vkCmdDrawIndexedIndirect` per draw
+ /// (`third_party/wgpu-hal/src/vulkan/command.rs`), and wgpu reports neither. `None` off Vulkan.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn vulkan_multi_draw_limit(adapter: &wgpu::Adapter) -> Option<u32> {
+     use wgpu::hal::api::Vulkan;
+     // Safety: only read from here; dropped before wgpu takes the adapter back.
+@@ -81,7 +83,7 @@ pub fn experimental_features() -> wgpu::ExperimentalFeatures {
+ /// content is BT.709, peaks at `peak` nits and is no darker than `black`. Needs a
+ /// device from `open_vulkan_device` and a configured surface; does nothing otherwise.
+ pub fn set_metadata(device: &wgpu::Device, surface: &wgpu::Surface<'_>, peak: f32, black: f32) {
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     {
+         use wgpu::hal::api::Vulkan;
+         // Safety: read-only access to handles wgpu keeps alive while these guards live.
+@@ -108,11 +110,11 @@ pub fn set_metadata(device: &wgpu::Device, surface: &wgpu::Surface<'_>, peak: f3
+         // Safety: a live swapchain of this device, one metadata entry for it.
+         unsafe { loader.set_hdr_metadata(&[swapchain], &[metadata(peak, black)]) };
+     }
+-    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", target_os = "ios"))]
+     let _ = (device, surface, peak, black);
+ }
+ 
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ fn metadata(peak: f32, black: f32) -> ash::vk::HdrMetadataEXT<'static> {
+     let xy = |x, y| ash::vk::XYColorEXT { x, y };
+     ash::vk::HdrMetadataEXT::default()
+diff --git a/crates/horizon-hdr/src/vulkan_interop.rs b/crates/horizon-hdr/src/vulkan_interop.rs
+index 16b930d..0dc3639 100644
+--- a/crates/horizon-hdr/src/vulkan_interop.rs
++++ b/crates/horizon-hdr/src/vulkan_interop.rs
+@@ -2,21 +2,21 @@
+ //! (external upscalers, OpenXR). All `unsafe` Vulkan/wgpu-hal calls live strictly inside this
+ //! module so `horizon-client-render` keeps `#![forbid(unsafe_code)]`.
+ 
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ use std::ffi::{CStr, CString};
+ use std::sync::{Mutex, OnceLock};
+ 
+ /// Maximum number of extra instance or device extensions accepted from mods.
+-#[cfg(any(not(target_os = "macos"), test))]
++#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+ const MAX_EXTRA_EXTENSIONS: usize = 64;
+ /// Maximum byte length of a single Vulkan extension name (`VK_MAX_EXTENSION_NAME_SIZE` is 256).
+-#[cfg(any(not(target_os = "macos"), test))]
++#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+ const MAX_EXTENSION_NAME_BYTES: usize = 256;
+ 
+ /// Device extensions that alter `wgpu-hal` allocator or feature expectations when appended
+ /// post-hoc after `physical_device_features` has already been queried
+ /// (`third_party/wgpu-hal/src/vulkan/adapter.rs`), unless `wgpu-hal` itself enabled them.
+-#[cfg(any(not(target_os = "macos"), test))]
++#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+ const DENYLISTED_POSTHOC_DEVICE_EXTENSIONS: &[&str] = &[
+     "VK_KHR_buffer_device_address",
+     "VK_EXT_buffer_device_address",
+@@ -66,14 +66,14 @@ fn granted_lock() -> &'static Mutex<VulkanGranted> {
+     GRANTED.get_or_init(|| Mutex::new(VulkanGranted::default()))
+ }
+ 
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ fn record_granted_instance(exts: Vec<String>) {
+     if let Ok(mut guard) = granted_lock().lock() {
+         guard.instance_extensions = exts;
+     }
+ }
+ 
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ fn record_granted_device(instance_exts: Vec<String>, device_exts: Vec<String>) {
+     if let Ok(mut guard) = granted_lock().lock() {
+         if !instance_exts.is_empty() {
+@@ -92,7 +92,7 @@ pub fn granted_extensions() -> VulkanGranted {
+ /// - Rejects empty strings, embedded NULs, non-ASCII, whitespace, and control characters.
+ /// - Rejects names longer than `MAX_EXTENSION_NAME_BYTES`.
+ /// - Caps the returned list at `MAX_EXTRA_EXTENSIONS`.
+-#[cfg(any(not(target_os = "macos"), test))]
++#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+ pub(crate) fn validate_extension_names(names: &[String]) -> Vec<String> {
+     let mut out = Vec::new();
+     for raw in names {
+@@ -118,7 +118,7 @@ pub(crate) fn validate_extension_names(names: &[String]) -> Vec<String> {
+ 
+ /// Filter out device extensions that are unsafe to append post-hoc after
+ /// `wgpu-hal` has already evaluated `physical_device_features`.
+-#[cfg(any(not(target_os = "macos"), test))]
++#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+ pub(crate) fn filter_posthoc_device_extensions(names: &[String]) -> Vec<String> {
+     let validated = validate_extension_names(names);
+     let mut out = Vec::with_capacity(validated.len());
+@@ -138,7 +138,7 @@ pub(crate) fn filter_posthoc_device_extensions(names: &[String]) -> Vec<String>
+ /// Bounded interning pool for validated, loader/device-offered extension names.
+ /// Only extensions that actually exist on the active Vulkan loader or physical device are
+ /// interned here, preventing unbounded memory growth from arbitrary mod strings.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ fn intern_offered_cstr(name: &str) -> Option<&'static CStr> {
+     static POOL: OnceLock<Mutex<Vec<&'static CStr>>> = OnceLock::new();
+     let pool = POOL.get_or_init(|| Mutex::new(Vec::new()));
+@@ -158,7 +158,7 @@ fn intern_offered_cstr(name: &str) -> Option<&'static CStr> {
+ /// Creates a Vulkan `wgpu::Instance` with validated, loader-offered `extra_instance_extensions`
+ /// enabled alongside `wgpu-hal`'s own extensions. Returns `None` when no extra extensions are
+ /// requested or if Vulkan instance initialization fails (caller falls back to `wgpu::Instance::new`).
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn create_vulkan_instance(
+     desc: &wgpu::InstanceDescriptor,
+     extra_instance_extensions: &[String],
+@@ -254,7 +254,7 @@ pub fn create_vulkan_instance(
+ 
+ /// Returns the raw `VkInstance` handle (`u64`) for a Vulkan `wgpu::Instance`, or `None` on
+ /// non-Vulkan backends / macOS.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn instance_raw_handle(instance: &wgpu::Instance) -> Option<u64> {
+     use ash::vk::Handle;
+     use wgpu::hal::api::Vulkan;
+@@ -270,7 +270,7 @@ pub fn instance_raw_handle(_instance: &wgpu::Instance) -> Option<u64> {
+ 
+ /// Returns the raw `VkPhysicalDevice` handle (`u64`) for a Vulkan `wgpu::Adapter`, or `None` on
+ /// non-Vulkan backends / macOS.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn adapter_physical_device(adapter: &wgpu::Adapter) -> Option<u64> {
+     use ash::vk::Handle;
+     use wgpu::hal::api::Vulkan;
+@@ -289,7 +289,7 @@ pub fn adapter_physical_device(_adapter: &wgpu::Adapter) -> Option<u64> {
+ ///
+ /// If opening with extra mod extensions fails, falls back to [`crate::open_vulkan_device`] so
+ /// `VK_EXT_hdr_metadata` is preserved.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn open_vulkan_device_with_extensions(
+     adapter: &wgpu::Adapter,
+     desc: &wgpu::DeviceDescriptor<'_>,
+@@ -406,7 +406,7 @@ pub fn open_vulkan_device_with_extensions(
+     None
+ }
+ 
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn record_granted_from_device(device: &wgpu::Device) {
+     use wgpu::hal::api::Vulkan;
+     // Safety: read-only access while `device` is alive.
+@@ -433,7 +433,7 @@ pub fn record_granted_from_device(_device: &wgpu::Device) {}
+ /// Returns `None` on non-Vulkan backends or macOS.
+ ///
+ /// The returned handles remain valid only while `device` is alive; mods must never destroy them.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn device_handles(device: &wgpu::Device) -> Option<VulkanDeviceHandles> {
+     use ash::vk::Handle;
+     use wgpu::hal::api::Vulkan;
+@@ -475,7 +475,7 @@ pub fn device_handles(_device: &wgpu::Device) -> Option<VulkanDeviceHandles> {
+ /// Returns `None` on non-Vulkan backends or macOS.
+ ///
+ /// The returned handle remains valid only while `texture` is alive; mods must never destroy it.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn texture_handle(texture: &wgpu::Texture) -> Option<VulkanTextureHandle> {
+     use ash::vk::Handle;
+     use wgpu::hal::api::Vulkan;
+@@ -539,7 +539,7 @@ mod tests {
+         );
+     }
+ 
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     #[test]
+     fn intern_pool_reuses_static_cstr_pointer() {
+         let a = intern_offered_cstr("VK_KHR_external_memory").unwrap();
+diff --git a/crates/horizon-mod-package/src/selection/context.rs b/crates/horizon-mod-package/src/selection/context.rs
+index 8322b61..e60d1a6 100644
+--- a/crates/horizon-mod-package/src/selection/context.rs
++++ b/crates/horizon-mod-package/src/selection/context.rs
+@@ -17,6 +17,13 @@ pub fn data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBu
+         if let Some(h) = &home {
+             return h.join("Library/Application Support");
+         }
++    } else if cfg!(target_os = "ios") {
++        // The sandbox container: HOME points there; Application Support is where
++        // an iOS app keeps its backed-up data. Without this the fallthrough lands
++        // in `.local/share` (empty HOME) or temp, which the next run wipes.
++        if let Some(h) = &home {
++            return h.join("Library/Application Support");
++        }
+     } else if let Some(d) = path("XDG_DATA_HOME") {
+         return d;
+     } else if let Some(h) = &home {
+diff --git a/crates/horizon-mod-render/src/render.rs b/crates/horizon-mod-render/src/render.rs
+index bee5c70..c54af91 100644
+--- a/crates/horizon-mod-render/src/render.rs
++++ b/crates/horizon-mod-render/src/render.rs
+@@ -14,6 +14,7 @@ pub use generated::{
+ pub use horizon_client_render::render_slots::celestial_sky::{
+     CelestialDrawError, CelestialSky, CelestialVertex, MAX_CELESTIAL_TRIANGLES,
+ };
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub use horizon_client_render::render_slots::vulkan_device::{
+     PickAdapterFn, VulkanDeviceHandles, VulkanDeviceRequest, VulkanGranted, VulkanTextureHandle,
+     device_handles as vulkan_device_handles, granted_extensions as vulkan_granted_extensions,
+@@ -448,12 +449,14 @@ pub fn celestial_sky(sky: &mut CelestialSky<'_>) {
+ }
+ 
+ /// Whether a mixin replaced [`vulkan_device_request`].
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ pub fn vulkan_device_request_hooked() -> bool {
+     replaced!(vulkan_device_request)
+ }
+ 
+ /// Called at most once on Vulkan startup so native mods can add Vulkan instance/device
+ /// extensions or register a physical-device affinity callback ([`VulkanDeviceRequest`]).
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ #[inline(never)]
+ #[horizon_mod_api_macros::replaceable]
+ pub fn vulkan_device_request(req: &mut VulkanDeviceRequest) {
+@@ -467,6 +470,7 @@ pub use horizon_client_render::render_slots::WorldLook;
+ pub fn install() {
+     use horizon_client_render::render_slots as engine;
+     engine::celestial_sky::install(|| replaced!(celestial_sky).then_some(celestial_sky));
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     engine::vulkan_device::install(|| {
+         replaced!(vulkan_device_request).then_some(vulkan_device_request)
+     });
+diff --git a/packaging/executable_link.rs b/packaging/executable_link.rs
+index e9fb909..131518c 100644
+--- a/packaging/executable_link.rs
++++ b/packaging/executable_link.rs
+@@ -13,6 +13,11 @@ pub fn arguments(target_os: &str, target_env: &str) -> Vec<String> {
+             "-Wl,-stack_size,{:#x}",
+             bytes + stack::HOST_HEADROOM
+         )],
++        // iOS: same requirement; UIKit's main thread gets the guest-sized stack at link time.
++        ("ios", _) => vec![format!(
++            "-Wl,-stack_size,{:#x}",
++            bytes + stack::HOST_HEADROOM
++        )],
+         _ => Vec::new(),
+     }
+ }
+diff --git a/packaging/ios/build-ios.sh b/packaging/ios/build-ios.sh
+new file mode 100755
+index 0000000..278d38e
+--- /dev/null
++++ b/packaging/ios/build-ios.sh
+@@ -0,0 +1,114 @@
++#!/bin/sh
++# Build the Horizon game for iOS (aarch64-apple-ios) and pack it into Horizon.ipa.
++# Cross-compiles from LINUX (no Mac needed): clang-19 + ld64.lld + the iPhoneOS 16.5
++# SDK from theos/sdks. On macOS (with Xcode) the same script works too — SDKROOT
++# then comes from xcrun.
++#
++# Env knobs (set by .github/workflows/ios.yml):
++#   PROFILE   fast (default) | release | dev
++#   SDK       path to the iPhoneOS SDK (Linux: theos/sdks checkout; macOS: xcrun)
++#   CLANG     path to clang-19 (Linux: /usr/lib/llvm-19/bin/clang-19)
++set -eu
++cd "$(dirname "$0")/../.."
++
++TARGET=aarch64-apple-ios
++PROFILE="${PROFILE:-fast}"
++OUT="target/$TARGET/$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE")"
++export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
++
++# --- toolchain: macOS uses Xcode; Linux uses clang-19 + ld64.lld + theos SDK ---
++if [ "$(uname)" = Darwin ]; then
++    export SDKROOT="${SDKROOT:-$(xcrun --sdk iphoneos --show-sdk-path)}"
++else
++    SDK="${SDK:-$HOME/sdks/iPhoneOS16.5.sdk}"
++    CLANG="${CLANG:-/usr/lib/llvm-19/bin/clang-19}"
++    LLVM_BIN="$(dirname "$CLANG")"
++    [ -x "$CLANG" ] || { echo "clang-19 not found at $CLANG (apt install clang-19 lld-19 llvm-19 libclang-common-19-dev)"; exit 1; }
++    [ -d "$SDK" ] || { echo "iPhoneOS SDK not found at $SDK (git clone theos/sdks)"; exit 1; }
++    export SDKROOT="$SDK"
++    # cc-rs crates (libmimalloc-sys, objc2, bindgen) compile C for iOS through these:
++    export CC="$CLANG --target=$TARGET16.0 -isysroot $SDK"
++    export CXX="$CLANG --target=$TARGET16.0 -isysroot $SDK"
++    # No -isystem for clang builtins: it breaks stdint include_next into the SDK
++    export CFLAGS="--target=$TARGET16.0 -isysroot $SDK"
++    export CXXFLAGS="$CFLAGS"
++    export BINDGEN_EXTRA_CLANG_ARGS="--target=$TARGET16.0 -isysroot $SDK"
++    export AR="$LLVM_BIN/llvm-ar" RANLIB="$LLVM_BIN/llvm-ranlib"
++    export CARGO_SDK_SYSROOT="$SDK"
++    export PATH="$LLVM_BIN:$PATH"
++fi
++
++cargo build --target "$TARGET" --profile "$PROFILE" -p horizon-game \
++    --no-default-features --features audio,controllers
++
++# --- .app bundle ---
++APP="packaging/ios/Horizon.app"
++rm -rf "$APP"
++mkdir -p "$APP"
++cp "$OUT/horizon-client" "$APP/horizon-client"
++cat > "$APP/Info.plist" <<'PLIST'
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++    <key>CFBundleExecutable</key><string>horizon-client</string>
++    <key>CFBundleIdentifier</key><string>dev.horizon.ios</string>
++    <key>CFBundleName</key><string>Horizon</string>
++    <key>CFBundleDisplayName</key><string>Horizon</string>
++    <key>CFBundlePackageType</key><string>APPL</string>
++    <key>CFBundleShortVersionString</key><string>0.1</string>
++    <key>CFBundleVersion</key><string>1</string>
++    <key>MinimumOSVersion</key><string>16.0</string>
++    <key>UIRequiresFullScreen</key><true/>
++    <key>UIStatusBarHidden</key><true/>
++    <key>UIFileSharingEnabled</key><true/>
++    <key>LSSupportsOpeningDocumentsInPlace</key><true/>
++    <key>UISupportedInterfaceOrientations</key>
++    <array>
++        <string>UIInterfaceOrientationLandscapeLeft</string>
++        <string>UIInterfaceOrientationLandscapeRight</string>
++    </array>
++    <key>UIDeviceFamily</key><array><integer>2</integer></array>
++</dict>
++</plist>
++PLIST
++
++# --- .ipa: Payload/Horizon.app zipped flat, unsigned (Xcode re-signs on install) ---
++IPA="packaging/ios/Horizon.ipa"
++rm -f "$IPA"
++STAGING="$(mktemp -d)"
++trap 'rm -rf "$STAGING"' EXIT
++mkdir -p "$STAGING/Payload"
++cp -R "$APP" "$STAGING/Payload/"
++(cd "$STAGING" && zip -qry Horizon.ipa Payload)
++mv "$STAGING/Horizon.ipa" "$IPA"
++echo "Built: $IPA ($(du -h "$IPA" | cut -f1))"
++
++# --- control build: hello-ios (winit minimum), packed the same way ---
++# If this .ipa runs and the game's does not, the failure is in game startup
++# code; if it also dies, the .ipa packing or the signature is at fault.
++if [ "${HELLO_IOS:-1}" = 1 ]; then
++    mkdir -p target/ios-hello
++    rustc --edition 2021 packaging/ios/hello-ios.rs \
++        --target "$TARGET" -o "target/ios-hello/hello-ios" \
++        -C linker="$(command -v clang-19)" \
++        -C link-arg=--target=aarch64-apple-ios16.0 \
++        -C link-arg=--sysroot="$SDKROOT" \
++        -C link-arg=-mios-version-min=16.0 \
++        -C link-arg=-fuse-ld=lld \
++        --extern winit="$(ls target/aarch64-apple-ios/*/deps/libwinit*.rlib 2>/dev/null | head -1)" 2>/dev/null \
++        || { echo "hello-ios: no prebuilt winit rlib, compiling from source"; \
++             mkdir -p target/ios-hello/vendor && cd target/ios-hello/vendor; \
++             [ -d winit ] || cargo fetch --manifest-path ../../.. >/dev/null 2>&1; \
++             cd - >/dev/null; \
++             rustc --edition 2021 packaging/ios/hello-ios.rs --target "$TARGET" \
++                 -o target/ios-hello/hello-ios -L target/aarch64-apple-ios/fast/deps; }
++    APP2="packaging/ios/hello-ios.app"
++    rm -rf "$APP2" && mkdir -p "$APP2"
++    cp target/ios-hello/hello-ios "$APP2/hello-ios"
++    sed -e 's/horizon-client/hello-ios/; s/CFBundleName<\/string>Horizon<\/string>/CFBundleName<\/string>hello-ios<\/string>/; s/CFBundleDisplayName<\/string>Horizon<\/string>/CFBundleDisplayName<\/string>hello-ios<\/string>/; s/dev\.horizon\.ios/dev.horizon.hello/' \
++        "$APP/Info.plist" > "$APP2/Info.plist"
++    (cd "$STAGING" && rm -rf Payload && cp -R "$APP2" Payload/ && zip -qry hello-ios.ipa Payload)
++    mv "$STAGING/hello-ios.ipa" packaging/ios/hello-ios.ipa
++    echo "Built: packaging/ios/hello-ios.ipa (control)"
++fi
+diff --git a/packaging/ios/hello-ios.rs b/packaging/ios/hello-ios.rs
+new file mode 100644
+index 0000000..468f970
+--- /dev/null
++++ b/packaging/ios/hello-ios.rs
+@@ -0,0 +1,26 @@
++//! Control build: the smallest winit window. If this runs on the device but the
++//! game does not, the failure is in game startup code; if it also dies, the
++//! .ipa packing or the signature is at fault. Bisect tool for the iOS port.
++#![cfg(target_os = "ios")]
++
++fn main() {
++    let Ok(event_loop) = winit::event_loop::EventLoop::new() else {
++        std::process::exit(1);
++    };
++    let window = winit::window::Window::new(&event_loop).unwrap();
++    window.set_title("hello-ios control");
++    let mut step = 0u32;
++    event_loop.run(move |event| match event {
++        winit::event::Event::AboutToWait => {
++            step += 1;
++            if step == 1 {
++                println!("hello-ios: first frame loop alive");
++            }
++        }
++        winit::event::Event::WindowEvent {
++            event: winit::event::WindowEvent::CloseRequested,
++            ..
++        } => std::process::exit(0),
++        _ => (),
++    });
++}

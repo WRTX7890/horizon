@@ -13,6 +13,11 @@ pub fn arguments(target_os: &str, target_env: &str) -> Vec<String> {
             "-Wl,-stack_size,{:#x}",
             bytes + stack::HOST_HEADROOM
         )],
+        // iOS: same requirement; UIKit's main thread gets the guest-sized stack at link time.
+        ("ios", _) => vec![format!(
+            "-Wl,-stack_size,{:#x}",
+            bytes + stack::HOST_HEADROOM
+        )],
         _ => Vec::new(),
     }
 }

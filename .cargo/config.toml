@@ -16,4 +16,17 @@ dev = "build --locked --profile fast -p horizon-game -p horizon-prepare"
 RUSTC_BOOTSTRAP = "1"
 
 [build]
-rustflags = ["-Zthreads=8"]
+rustflags = []
+# iOS cross-compilation from Linux: clang-19 (driver) + ld64.lld (Mach-O linker) with the
+# iPhoneOS SDK from theos/sdks. cctools-port is not needed: ld64.lld links iOS binaries and
+# reads the SDK's .tbd stubs directly. build-ios.sh exports the env these reference.
+[target.aarch64-apple-ios]
+linker = "clang-19"
+ar = { command = "llvm-ar" }
+ranlib = { command = "llvm-ranlib" }
+rustflags = [
+  "-C", "link-arg=--target=aarch64-apple-ios16.0",
+  "-C", "link-arg=--sysroot=${CARGO_SDK_SYSROOT}",
+  "-C", "link-arg=-mios-version-min=16.0",
+  "-C", "link-arg=-fuse-ld=lld",
+]

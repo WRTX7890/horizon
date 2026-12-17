@@ -12214,6 +12214,8 @@ pub(crate) fn run_with(
         // The game build started by hand (the release's zip), not by the
         // launcher: a window says where to get it. Scripts and servers get
         // the error.
+        #[cfg(target_os = "ios")]
+        horizon_guest_stack::ios_log::log(format_args!("missing_resources: {error}"));
         if !options.offscreen && !synchronous_startup(&options) {
             log::error!("Horizon: {error}");
             let settings = Settings::load(&Game::options_path());

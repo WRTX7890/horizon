@@ -17,6 +17,13 @@ pub fn data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBu
         if let Some(h) = &home {
             return h.join("Library/Application Support");
         }
+    } else if cfg!(target_os = "ios") {
+        // The sandbox container: HOME points there; Application Support is where
+        // an iOS app keeps its backed-up data. Without this the fallthrough lands
+        // in `.local/share` (empty HOME) or temp, which the next run wipes.
+        if let Some(h) = &home {
+            return h.join("Library/Application Support");
+        }
     } else if let Some(d) = path("XDG_DATA_HOME") {
         return d;
     } else if let Some(h) = &home {
