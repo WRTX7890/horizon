@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Install LLVM toolchain
         run: |
           sudo apt-get update
@@ -40,8 +40,18 @@ jobs:
           SDK: ${{ runner.temp }}/sdks/iPhoneOS16.5.sdk
           CLANG: /usr/lib/llvm-19/bin/clang-19
         run: |
+          set +e
           chmod +x packaging/ios/build-ios.sh
-          ./packaging/ios/build-ios.sh
+          ./packaging/ios/build-ios.sh 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            # The raw log needs a GitHub sign-in; annotations do not: emit the first
+            # errors and the log tail so a failure is readable without authentication.
+            awk '/^error|^clang: error|^ld: |^rustc:/{a=$0; getline b; getline c; print substr(a " | " b " | " c, 1, 480)}' build.log | head -6 | while IFS= read -r m; do printf '::error::%s\n' "$m"; done
+            tail -n 6 build.log | cut -c1-230 | head -4 | while IFS= read -r m; do printf '::error::[tail] %s\n' "$m"; done
+            exit "$rc"
+          fi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4

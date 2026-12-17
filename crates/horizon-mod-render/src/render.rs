@@ -14,11 +14,8 @@ pub use generated::{
 pub use horizon_client_render::render_slots::celestial_sky::{
     CelestialDrawError, CelestialSky, CelestialVertex, MAX_CELESTIAL_TRIANGLES,
 };
-<<<<<<< ours
 pub use horizon_client_render::render_slots::upscale::NativeUpscale;
-=======
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
->>>>>>> theirs
 pub use horizon_client_render::render_slots::vulkan_device::{
     PickAdapterFn, VulkanDeviceHandles, VulkanDeviceRequest, VulkanGranted, VulkanTextureHandle,
     device_handles as vulkan_device_handles, granted_extensions as vulkan_granted_extensions,
@@ -488,11 +485,8 @@ pub use horizon_client_render::render_slots::WorldLook;
 pub fn install() {
     use horizon_client_render::render_slots as engine;
     engine::celestial_sky::install(|| replaced!(celestial_sky).then_some(celestial_sky));
-<<<<<<< ours
     engine::upscale::install(|| replaced!(native_upscale).then_some(native_upscale));
-=======
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
->>>>>>> theirs
     engine::vulkan_device::install(|| {
         replaced!(vulkan_device_request).then_some(vulkan_device_request)
     });

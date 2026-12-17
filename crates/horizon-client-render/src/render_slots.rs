@@ -7,13 +7,10 @@ use glam::{DVec3, Mat4, Vec3};
 use std::sync::OnceLock;
 
 pub mod celestial_sky;
-<<<<<<< ours
 pub mod upscale;
 pub use upscale::NativeUpscale;
-=======
 // Vulkan slot only where Vulkan exists (the cfg matches horizon-hdr::vulkan_interop).
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
->>>>>>> theirs
 pub mod vulkan_device;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub use vulkan_device::{

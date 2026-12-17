@@ -651,7 +651,12 @@ async fn open_backend(
         Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
         Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
     };
-<<<<<<< ours
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let (surface, adapter) = match surface_and_adapter(&instance, window, offscreen).await {
+        Ok(found) => found,
+        Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
+        Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
+    };
     // NVIDIA's Windows Vulkan driver before branch 430 crashes inside nvoglv64.dll
     // shortly after the first frame on some cards (#18073); skip it under Auto so
     // DirectX 12 runs on the same driver instead of the game dying uncatchably.
@@ -669,14 +674,6 @@ async fn open_backend(
             adapter_info.driver_info.trim()
         )));
     }
-=======
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let (surface, adapter) = match surface_and_adapter(&instance, window, offscreen).await {
-        Ok(found) => found,
-        Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
-        Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
-    };
->>>>>>> theirs
     // NoAdapter, so `open_with_retry` asks again: with the non-conformant
     // adapters shown, wgpu ranks a real GPU (hasvk on Ivy Bridge or Haswell)
     // above a software one. The second try's error is final either way.
